@@ -113,6 +113,21 @@
    :w-max 1.0
    :eta 0.3 ;; fraction of the prediction error closed per trial
 
+   ;; ## Readout variant
+   ;; :delta    one signed weight per KC (default, see Picture).
+   ;; :opponent two non-negative weight vectors, EN+ (approach) and EN-
+   ;;           (avoid), preference = mean(w+ - w-). A positive error grows w+,
+   ;;           a negative error grows w-; they never shrink by learning, only
+   ;;           by decay during pauses. Extinction is then a second memory.
+   :readout :delta
+   ;; :opponent only: does an omitted expected reward (delta < 0 without
+   ;; punishment) teach EN-? False means only punishment teaches EN-.
+   :omission-signal? true
+   ;; Decay per unit of time (see `pause`), applied as w <- w (1 - decay)^n.
+   ;; ASSUMPTION: the extinction (EN-) memory decays faster.
+   :decay-approach 0.0
+   :decay-avoid 0.0
+
    ;; ## Behaviour: P(response) = sigmoid(beta * preference + bias)
    ;; ASSUMPTION: the bias makes a naive animal respond to ~12% of odors.
    :beta 8.0
@@ -211,7 +226,9 @@
                    (vec (repeatedly (count pns)
                                     #(+ g-0 (* g-0-jitter (- (* 2.0 (.nextDouble r)) 1.0))))))
                  kc-pns)
-     :w (vec (repeat n-kc 0.0))}))
+     :w (vec (repeat n-kc 0.0))
+     :w-approach (vec (repeat n-kc 0.0))
+     :w-avoid (vec (repeat n-kc 0.0))}))
 
 ;; ---------------------------------------------------------------------------
 ;; # Forward pass
@@ -251,11 +268,13 @@
 (defn preference
   "The valence weights w of the active KCs, averaged so that it does not depend on
   how many KCs an odor recruits. Ranges over [-w-max, w-max], naive 0."
-  [{:keys [w]} code]
-  (if (empty? code)
-    0.0
-    (/ (reduce + (map w code))
-       (count code))))
+  [{:keys [w w-approach w-avoid params]} code]
+  (cond
+    (empty? code) 0.0
+    (= :opponent (:readout params))
+    (/ (reduce + (map #(- (w-approach %) (w-avoid %)) code)) (count code))
+    :else
+    (/ (reduce + (map w code)) (count code))))
 
 (defn response-probability
   "Probability of a conditioned response (e.g. proboscis extension)."
@@ -302,6 +321,25 @@
 (defn- update-weights-at [ws code f]
   (persistent! (reduce (fn [ws j] (assoc! ws j (f (ws j)))) (transient ws) code)))
 
+(defn- learn-opponent [net code reinforcement]
+  (let [{:keys [eta w-max omission-signal?]} (:params net)
+        delta (- (valence reinforcement) (preference net code))
+        grow (fn [d] #(min w-max (+ % d)))]
+    (cond
+      (pos? delta) (update net :w-approach update-weights-at code (grow (* eta delta)))
+      (and (neg? delta) (or omission-signal? (= reinforcement :punish)))
+      (update net :w-avoid update-weights-at code (grow (* eta (- delta))))
+      :else net)))
+
+(defn pause
+  "Let `n` units of time pass without odors: opponent weights decay."
+  [net n]
+  (let [{:keys [decay-approach decay-avoid]} (:params net)
+        f (fn [d] (let [k (Math/pow (- 1.0 d) n)] (fn [ws] (mapv #(* k %) ws))))]
+    (-> net
+        (update :w-approach (f decay-approach))
+        (update :w-avoid (f decay-avoid)))))
+
 (defn- learn-kc-en [net code reinforcement]
   (let [{:keys [eta w-max]} (:params net)
         delta (- (valence reinforcement) (preference net code))
@@ -330,7 +368,9 @@
   updated network."
   [net odor reinforcement]
   (let [code (kc-code net odor)
-        net (learn-kc-en net code reinforcement)]
+        net (if (= :opponent (get-in net [:params :readout]))
+              (learn-opponent net code reinforcement)
+              (learn-kc-en net code reinforcement))]
     (if (and (= reinforcement :reward) (get-in net [:params :pn-kc-plasticity?]))
       (learn-pn-kc net odor code)
       net)))
@@ -345,15 +385,18 @@
 ;; Results are averaged over independently wired "bees".
 
 (defn run-protocol
-  "Run trials on one network. Returns {:net final-net :trials [...]}."
+  "Run trials on one network. Returns {:net final-net :trials [...]}.
+  A trial [:pause n] lets n units of time pass (see `pause`) and records nothing."
   [net stimuli trials]
   (reduce (fn [{:keys [net] :as acc} [k reinforcement]]
-            (let [odor (or (stimuli k)
+            (if (= k :pause)
+             (assoc acc :net (pause net reinforcement))
+             (let [odor (or (stimuli k)
                            (throw (ex-info (str "No stimulus " (pr-str k)) {:stimulus k :known (keys stimuli)})))
                   p (response-probability net odor)]
               (-> acc
                   (assoc :net (learn net odor reinforcement))
-                  (update :trials conj {:stimulus k :reinforcement reinforcement :p p}))))
+                  (update :trials conj {:stimulus k :reinforcement reinforcement :p p})))))
           {:net net :trials []}
           trials))
 
